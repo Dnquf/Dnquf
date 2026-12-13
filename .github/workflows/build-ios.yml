@@ -1,0 +1,103 @@
+# mafikgram iOS: облачная сборка Telegram-iOS на GitHub Actions.
+# НЕ ПРОВЕРЕНО: написано без доступа к репозиторию Telegram-iOS. Если шаг упал,
+# смотри лог и сверяйся с README репозитория (build-system/Make/Make.py).
+name: Build mafikgram iOS (IPA)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 360
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Show disk and free some space
+        run: |
+          df -h /
+          sudo rm -rf "$HOME/Library/Android" /usr/local/lib/android "$HOME/.dotnet" 2>/dev/null || true
+          df -h /
+
+      - name: Select Xcode required by the repo
+        run: |
+          set +e
+          WANT=$(python3 -c "import json;print(json.load(open('versions.json')).get('xcode',''))" 2>/dev/null)
+          echo "Repo wants Xcode: '$WANT'"
+          ls /Applications | grep -i xcode
+          if [ -n "$WANT" ] && [ -d "/Applications/Xcode_${WANT}.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_${WANT}.app"
+          else
+            echo "Exact Xcode not found, using runner default"
+          fi
+          xcodebuild -version
+
+      - name: Apply mafikgram patches (if any)
+        run: |
+          if ls ios-patches/*.patch >/dev/null 2>&1; then
+            for p in ios-patches/*.patch; do
+              echo "Applying $p"
+              git apply --whitespace=nowarn "$p"
+            done
+          else
+            echo "No ios-patches/*.patch: building plain Telegram-iOS"
+          fi
+
+      - name: Write build configuration
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+        run: |
+          : "${BUNDLE_ID:=org.mafikgram.app}"
+          cat > /tmp/mafik-config.json <<JSON
+          {
+            "bundle_id": "${BUNDLE_ID}",
+            "api_id": "${TG_API_ID}",
+            "api_hash": "${TG_API_HASH}",
+            "team_id": "AAAAAAAAAA",
+            "app_center_id": "0",
+            "is_internal_build": "true",
+            "is_appstore_build": "false",
+            "appstore_id": "0",
+            "app_specific_url_scheme": "mafikgram",
+            "premium_iap_product_id": "",
+            "enable_siri": false,
+            "enable_icloud": false
+          }
+          JSON
+          python3 -c "import json;json.load(open('/tmp/mafik-config.json'));print('config ok')"
+
+      - name: Cache Bazel
+        uses: actions/cache@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-${{ runner.os }}-${{ hashFiles('versions.json', 'WORKSPACE') }}
+          restore-keys: bazel-${{ runner.os }}-
+
+      - name: Build IPA (unsigned, fake codesigning)
+        run: |
+          python3 build-system/Make/Make.py \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            build \
+            --configurationPath=/tmp/mafik-config.json \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64
+
+      - name: Collect IPA
+        run: |
+          mkdir -p out
+          find bazel-bin -name '*.ipa' -exec cp {} out/ \; 2>/dev/null
+          ls -la out
+          test -n "$(ls out/*.ipa 2>/dev/null)" || { echo "IPA not found"; exit 1; }
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: mafikgram-ipa
+          path: out/*.ipa
+          retention-days: 14
